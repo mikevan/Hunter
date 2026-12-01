@@ -79,6 +79,7 @@
 #include "C5MonitorSource.h"
 #include "C5ReconRadio.h"
 #include "C5SdLog.h"
+#include "WifiEnvironment.h"
 #include "CardTransferLogic.h"
 #include "C5StageLog.h"
 #include "TDongleC5Pins.h"
@@ -158,6 +159,8 @@ const char *modeName(RunMode m)
 // ---- The event-log lock --------------------------------------------------------
 
 SemaphoreHandle_t gEventLock = nullptr;
+// Allocated in PSRAM before the radio starts. The loop reads labels under the event lock.
+WifiEnvironment *gWifiEnvironment = nullptr;
 
 void lockEvents(void *)
 {
@@ -195,7 +198,21 @@ private:
         LockedMonitor *me = static_cast<LockedMonitor *>(self);
         if (me->_sink == nullptr) return;
         lockEvents(nullptr);
-        me->_sink(candidate, me->_context);
+        if (gWifiEnvironment && candidate.sourceKind == SourceKind::Wifi &&
+            (candidate.detector == ReconTarget::Deauth || candidate.detector == ReconTarget::Eapol)) {
+            char target[54];
+            const bool eapol = candidate.detector == ReconTarget::Eapol;
+            if (eapol) WifiEnvironment::formatTarget(gWifiEnvironment->frameTarget(), target, sizeof(target));
+            else gWifiEnvironment->formatReceiver(target, sizeof(target));
+            char detail[MonitorEvent::kDetailSize];
+            snprintf(detail, sizeof(detail), eapol ? "%s: %s" : "%s. Target: %s", candidate.detail, target);
+            recon::Candidate named = candidate;
+            named.detail = detail;
+            gWifiEnvironment->publishTarget(target, eapol);
+            me->_sink(named, me->_context);
+        } else {
+            me->_sink(candidate, me->_context);
+        }
         unlockEvents(nullptr);
         // An attack burst or a handshake is worth staying on this channel for:
         // tell the scheduler to hold it briefly before the next hop. atMs is
@@ -254,8 +271,9 @@ void lockEvidence(void *) { xSemaphoreTake(gEvidenceLock, portMAX_DELAY); }
 void unlockEvidence(void *) { xSemaphoreGive(gEvidenceLock); }
 
 // Every Wi-Fi frame, before classification (C5ReconRadio::setFrameTap).
-void evidenceTap(const uint8_t *frame, uint16_t len, int8_t rssi, uint8_t channel, uint32_t nowMs, void *)
+void wifiFrameTap(const uint8_t *frame, uint16_t len, int8_t rssi, uint8_t channel, uint32_t nowMs, void *)
 {
+    if (gWifiEnvironment) gWifiEnvironment->observe(frame, len);
     if (!gEvidence.attached()) return;
     lockEvidence(nullptr);
     gEvidence.noteFrame(frame, len, rssi, channel, nowMs);
@@ -1389,7 +1407,6 @@ void setup()
                       static_cast<unsigned>(evidence::kWindows), static_cast<unsigned>(evidence::kWindowFrames),
                       static_cast<unsigned>(evidence::kRingFrames), static_cast<unsigned>(evidence::kMaxFrameBytes));
         gEvidenceScheduler = &gMonitor.scheduler();
-        if (ok) gRadio.setFrameTap(evidenceTap, nullptr);
         // The card copy's buffer: one whole window as a pcap file.
         if (ok) gEvidencePcap = static_cast<uint8_t *>(
             heap_caps_malloc(evidence::kMaxWindowPcapBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -1442,6 +1459,14 @@ void setup()
                           static_cast<unsigned long>(gSdLog.counters().legacyRenamed));
         else Serial.println("No SD card: events and evidence are kept in memory only");
     }
+    // Keep AP names out of the internal heap used by BLE.
+    if (void *storage = heap_caps_malloc(sizeof(WifiEnvironment), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+        gWifiEnvironment = new (storage) WifiEnvironment{};
+    } else {
+        Serial.println("Wi-Fi target labeling unavailable: PSRAM allocation failed");
+    }
+    if (gWifiEnvironment || gEvidence.attached()) gRadio.setFrameTap(wifiFrameTap, nullptr);
+
     gRadio.setStageLog(&gStage);
     gRadio.begin(true); // Wi-Fi first, as in 2A; both bands
 #if defined(LAYERTIME_MEASURE)
@@ -1692,7 +1717,12 @@ void loop()
         fresh = true;
     }
     gLastEventId = lastId;
+    char wifiTarget[54];
+    bool wifiTargetEapol = false;
+    const bool haveWifiTarget = gWifiEnvironment && !gCardSend.active &&
+                                gWifiEnvironment->takeTarget(wifiTarget, wifiTargetEapol);
     unlockEvents(nullptr);
+    if (haveWifiTarget) Serial.printf("%s %s\n", wifiTargetEapol ? "EAPOL AP" : "DEAUTH target", wifiTarget);
     if (fresh) {
         Serial.printf("event %lu %s %s %s rssi %d ch %u\n", static_cast<unsigned long>(latest.eventId),
                       recon::detectorName(latest.detector), latest.sourceId, latest.detail,
